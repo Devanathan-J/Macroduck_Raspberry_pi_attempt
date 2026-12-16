@@ -108,7 +108,7 @@ class Policy:
             twist = np.zeros(3, dtype=np.float32)
         elif self.swap_xy_cmd:
             # Map web/gamepad [vx_fwd, vy_left, wz] -> Macroduck body [+X right, +Y fwd, +Z up].
-            twist = np.array([-float(cmd[1]), float(cmd[0]), float(cmd[2])], dtype=np.float32)
+            twist = np.array([-float(cmd[1]), -float(cmd[0]), float(cmd[2])], dtype=np.float32)
         else:
             twist = cmd
         head_cmd = np.zeros(4, dtype=np.float32) if head is None else head
