@@ -3,8 +3,9 @@
 Replaces the Arduino Uno Q STM32 + RouterBridge with a single-board Pi 4 loop:
 - Feetech STS3215 servos over UART (default /dev/serial0 @ 1,000,000 baud) via pyserial
 - MPU6050 IMU over I2C (default bus 1, addr 0x68) via mpu_fusion.MPU6050Fusion
-  using axis_map=(2, -1, 3) to translate macroduck_v4 (+Y fwd, +X right, +Z up)
-  into microduck_rl body frame (+X fwd, +Y left, +Z up).
+  python
+#   using axis_map=(1, 2, 3) to translate macroduck_v4 (+Y fwd, +X right, +Z up)
+#   into microduck_rl body frame (+X fwd, +Y left, +Z up).
 """
 from __future__ import annotations
 

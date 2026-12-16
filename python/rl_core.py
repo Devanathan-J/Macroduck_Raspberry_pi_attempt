@@ -87,7 +87,7 @@ ACTION_DIM = 14
 ACTION_SCALE = 0.25
 
 # microduck_rl / mjlab policies are UNFILTERED (no action low-pass in training).
-ACTION_ALPHA = 0.0
+ACTION_ALPHA = 0.40
 
 ACTION_ALPHA_HEAD = 0.0
 
