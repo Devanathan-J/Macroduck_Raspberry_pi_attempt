@@ -1,0 +1,4 @@
+name: Microduck Pi4 Runtime
+description: Single-board Raspberry Pi 4 runtime (STS3215 UART + MPU6050 I2C + microduck_rl policies, no Arduino Uno Q / no calibration).
+icon: 🦆
+ports: [9527]
