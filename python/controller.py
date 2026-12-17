@@ -83,7 +83,7 @@ SERVO_FEEDBACK_GRACE_US = 150_000
 FEEDBACK_HOLD_S = .15
 FEEDBACK_HOLD_REASON = 'STM32 feedback timed out; motion paused, holding last targets'
 IMU_DISARM_REASON = 'sensor feedback lost; disarmed'
-BRIDGE_STALL_S = 1.
+BRIDGE_STALL_S = 15.
 BRIDGE_RECOVERY_REASON = 'STM32 Bridge is reconnecting. 运动通信恢复中，请稍后重试。'
 ACTION_PREPARE_S = 0.2
 ACTION_PREPARE_TIMEOUT_S = 0.5
@@ -92,7 +92,7 @@ ROLLER_VX_ACCEL_LIMIT = 0.50  # Soft-start accel slew rate (units/s); zero delay
 VOICE_TWIST_KEEP = 0.75 ** (CONTROL_PERIOD / 0.05)  # Match 9527's 50 ms 0.75/0.25 smoothing at 50 Hz.
 ROLLER_HIPS = tuple(MOTOR_IDS.index(i) for i in (11, 21))
 ROLLER_CAPTURE_DEG = 8.
-MANUAL_INPUT_TIMEOUT_S = 1.
+MANUAL_INPUT_TIMEOUT_S = 15.
 COMMAND_ACC_X_BIAS_MS2 = 0.0  # Disabled for Macroduck (+Y fwd; avoids lateral trim).
 COMMAND_ACC_X_BIAS_VX_FULL = 0.2  # Walking vx (m/s) where full longitudinal trim applies.
 COMMAND_ACC_X_BIAS_RATE_MS3 = 3.0  # Max slew rate (m/s^2 per s) to prevent virtual-tilt shocks.
@@ -119,7 +119,6 @@ class EncoderAlarm:
             self.starts.append(now)
             self.started = now
         elif now - self.last >= FEEDBACK_HOLD_S:
-            # A feedback gap proves neither continuity nor a separate episode.
             self.started = now
         self.last = now
         if now - self.started >= self.PERSISTENT_S:
@@ -175,8 +174,6 @@ class RollerStopPose:
             self.confirmed = True
 
     def apply(self, target, now):
-        # Never overwrite or clamp leg targets open-loop; the roller policy stays in
-        # closed-loop balance control on all 14 joints.
         return
 
 
@@ -207,6 +204,7 @@ class Controller:
         self.right_kick_policy = Policy()
         self.left_kick_policy = Policy()
         self.kick_policies = {'left': self.left_kick_policy, 'right': self.right_kick_policy}
+        self._walk_blend = 0.0  # 0.0 = Hold Default Pose, 1.0 = Full Walking Policy
         self.recovery = Recovery(period_s=CONTROL_PERIOD)
         self.stall = StallRecovery()
         self._last_policy_file = None
@@ -403,7 +401,6 @@ class Controller:
             self.battery_deadline = now + BATTERY_WARNING_TIMEOUT_S
             self.battery_sit_since = None
             self._cancel_preparation_locked()
-            # The ordinary sit entry point enforces calibration, recovery and action interlocks.
             if (self.mode in ('hold', 'policy') and self.feedback and self.feedback.enabled
                     and self.sitstand_phase == 'idle'):
                 try:
@@ -528,8 +525,6 @@ class Controller:
             if self.filtered['imu_fusion_updated']:
                 self.heading.observe(self._heading_motion_locked(now), self.filtered['grav'],
                                      self.filtered['gyro_rad'], self._imu_source_time)
-            # STM32 retains the last measured angle when a servo does not reply.
-            # Only real replies enter the history used by the motion readiness check.
             self._servo_feedback_history.append((fb.seq, fb.sample_us, now, fb.mask))
             if self.mode in ('policy', 'hold') and fb.enabled and not mcu_reset:
                 activity = self._stall_activity_locked(now) if self.mode == 'policy' else 'walk'
@@ -580,6 +575,7 @@ class Controller:
 
     def _disarm_now(self):
         self.arm_pending = False
+        self._walk_blend = 0.0
         self.seq = (self.seq + 1) & 0xffffffff
         sample = self.feedback.sample_us if self.feedback else 0
         self.bridge.notify('duck_command', encode_command(self.seq, sample, DISARM, DEFAULT_DEG))
@@ -621,6 +617,7 @@ class Controller:
             self.heading.reset()
             self.recovery.reset(); self.policy_needs_reset = True
             self._cancel_actions_locked()
+            self._walk_blend = 0.0
             self.last_error = ''
             self.web_time = time.monotonic()
             self.twist, self.head, self.mouth = [0.0]*3, [0.0]*4, 0.0
@@ -628,7 +625,6 @@ class Controller:
             if previous == 'servo_debug' and mode != 'servo_debug':
                 self.bridge.notify('duck_servo', encode_servo(SERVO_EXIT, 10))
             if mode == 'servo_debug':
-                # Opening setup stops motion before the MCU takes the servo bus.
                 self._disarm_now()
                 self.bridge.notify('duck_servo', encode_servo(SERVO_ENTER, 10))
             elif previous in EXCLUSIVE_MODES:
@@ -660,12 +656,11 @@ class Controller:
                     self.policy.reset_action_filter()
                     self.policy.warm(1)
                 self.roller_mode = enabled
-                self.stall.clear_candidates()  # Start the new mode with fresh alarm evidence.
+                self.stall.clear_candidates()
                 self._roller_stride = None
                 self._finish_roller_glide_locked('interrupted')
                 self.heading.kp = self.heading.SKATE_KP if enabled else self.heading.KP
                 self.heading.reset()
-                # Drop any action computed by the previously selected walk model.
                 self.generation += 1
                 if (self.recovery.phase == 'walk' and not self.pick_active
                         and not self._roulade_on(time.monotonic())):
@@ -730,6 +725,7 @@ class Controller:
     def _cancel_actions_locked(self):
         self._cancel_preparation_locked()
         self._action_first_target = None
+        self._walk_blend = 0.0
         self._stop_pick_locked()
         self._stop_roulade_locked()
         self._stop_sitstand_locked()
@@ -820,7 +816,6 @@ class Controller:
         return True
 
     def _record_roulade_frame_locked(self, submitted, inference_ms, wait_ms, step_ms):
-        # Start the action clock only after submitting its first actual target.
         if self.roulade_pending:
             self.roulade_pending = False
             self._roulade_started_at = submitted
@@ -1132,7 +1127,6 @@ class Controller:
                                  'and retry using the same ID.') from exc
             try:
                 kp, kd = RECOMMENDED_GAINS
-                # The write acknowledgement checks both the EEPROM and runtime registers.
                 gains = self._servo_op('set_gains', new_id, kp=kp, kd=kd)
                 if (gains['kp'], gains['kd']) != (kp, kd):
                     raise ValueError('unexpected gain readback')
@@ -1191,7 +1185,6 @@ class Controller:
         payload = encode_servo_test(op, target_id, session, offset_deg)
         if op == SERVO_TEST_STOP:
             with self.lock:
-                # Free the exchange slot even if the in-flight angle update lost its reply.
                 if self.servo_expected_reply == (SERVO_TEST_MOVE, target_id, session):
                     self.servo_expected_reply = None
                     self.servo_reply_event.set()
@@ -1204,8 +1197,6 @@ class Controller:
                     if (self.mode != 'servo_debug' or not fb or not fb.servo_debugging
                             or fb.enabled or now - self.rx_time >= .15):
                         raise ValueError('Servo setup is not ready for the position test.')
-                    # START reads the encoder on the MCU before enabling torque.
-                    # Only legacy MOVE sessions need the Linux feedback-mask check.
                     if (op == SERVO_TEST_MOVE and self.guarded_servo_test != (target_id, session)
                             and not fb.mask & (1 << MOTOR_IDS.index(target_id))):
                         raise ValueError(f'No servo replied at ID {target_id}.')
@@ -1263,14 +1254,15 @@ class Controller:
             return
         self._finish_roller_glide_locked('interrupted')
         self.fault_hold = True
-        self.generation += 1  # Drop an ONNX result computed before the pause.
+        self.generation += 1
         self.arm_pending = False
+        self._walk_blend = 0.0
         self.last_error = BRIDGE_RECOVERY_REASON if command_stalled else FEEDBACK_HOLD_REASON
         if self.input_source in ('web', 'gamepad') and any(self.twist):
             self._motion_needs_neutral.add(self.input_source)
         self.twist = [0.0]*3
         if self.sitstand_phase == 'sit':
-            self._cancel_preparation_locked()  # Keep the seated posture.
+            self._cancel_preparation_locked()
         else:
             self._cancel_actions_locked()
         self.heading.reset()
@@ -1296,7 +1288,6 @@ class Controller:
                 self._pause_for_feedback_locked(now - self.rx_time)
 
     def bridge_stall(self):
-        """Called by the watchdog. An advancing MCU state can still have a stale command echo."""
         with self.lock:
             now = time.monotonic()
             last_feedback = self.rx_time if self.feedback else self.started
@@ -1323,14 +1314,11 @@ class Controller:
             first = self._bridge_confirmation_seq
             if (first is None or fb.command_age_us >= FEEDBACK_HOLD_S * 1e6
                     or elapsed_us(fb.command_seq, first) > elapsed_us(self.seq, first)):
-                # Verify command acceptance using the MCU's retained target.
-                # This packet cannot enable torque or continue a queued action.
                 hold = mode in ('hold', 'policy') and fb.enabled
                 self._send_motion_locked(fb, HOLD if hold else DISARM, fb.targets)
                 if first is None:
                     self._bridge_confirmation_seq = self.seq
                 return False
-        # The MCU ignores normal command sequences during calibration and setup.
         self.bridge_recovery = None
         self._bridge_confirmation_seq = None
         print('[bridge-recovery] Motion Bridge recovered', flush=True)
@@ -1364,6 +1352,7 @@ class Controller:
         self.generation += 1
         self.arm_pending = False
         self.policy_needs_reset = True
+        self._walk_blend = 0.0
         self._cancel_actions_locked()
         self.twist, self.head, self.mouth = [0.]*3, [0.]*4, 0.
         self._motion_needs_neutral.update(('web', 'gamepad'))
@@ -1523,10 +1512,8 @@ class Controller:
             self._roller_transition_locked('gliding')
         if pose:
             if any(t):
-                # Manual joystick/key input always regains control immediately.
                 self._finish_roller_glide_locked('manual_input')
             elif source == pose.owner and roller_release:
-                # Check the prior heartbeat and phase timeout before allowing renewal.
                 self._check_roller_glide_locked(now)
                 if self._roller_pose is pose:
                     pose.seen = now
@@ -1550,8 +1537,6 @@ class Controller:
             if mode in ('hold','policy'):
                 if not fb or age >= FEEDBACK_HOLD_S:
                     self._pause_for_feedback_locked(age)
-                    # In normal mode the MCU keeps the last target until it
-                    # receives another one or its own IMU/Bridge guard trips.
                     return
                 lost = None
                 if fb.enabled and not self.bridge_recovery and self._command_stalled_locked(now, FEEDBACK_HOLD_S):
@@ -1561,8 +1546,6 @@ class Controller:
                 if not fb.imu_ok or imu_timed_out:
                     lost = IMU_DISARM_REASON
                     if self.servo_feedback_log:
-                        # The MCU also clears imu_ok on stale samples. Keep the flag and
-                        # classify by age first so a known timeout remains distinguishable.
                         self.servo_feedback_log.record('imu_feedback_disarm', fb, mode, now,
                             self.diagnostics.get('servo_bus_voltage_mv'), self.diagnostic_time,
                             reason='imu_timeout' if imu_timed_out else 'imu_invalid',
@@ -1583,16 +1566,17 @@ class Controller:
                 if lost:
                     self.mode = mode = 'shadow'; self.generation += 1
                     self.arm_pending = False; self.last_error = lost
+                    self._walk_blend = 0.0
                     generation = self.generation
                     self.recovery.reset(); self.policy_needs_reset = True
                     self._cancel_actions_locked()
-                elif time.monotonic()-self.web_time > MANUAL_INPUT_TIMEOUT_S:
-                    # Browser inactivity stops travel without releasing torque.
-                    self.twist = [0.0]*3
+                #elif time.monotonic()-self.web_time > MANUAL_INPUT_TIMEOUT_S:
+                    #self.twist = [0.0]*3
             elif mode in EXCLUSIVE_MODES:
                 if time.monotonic()-self.web_time > 2.0:
                     self.mode = mode = 'shadow'; self.generation += 1
                     self.last_error = 'servo_debug heartbeat lost; exited'
+                    self._walk_blend = 0.0
                     generation = self.generation
                     self.bridge.notify('duck_servo', encode_servo(SERVO_EXIT, 10))
                     self._disarm_now()
@@ -1743,6 +1727,7 @@ class Controller:
                         self.generation += 1
                         self.arm_pending = False
                         self.policy_needs_reset = True
+                        self._walk_blend = 0.0
                         self.last_error = 'Fall detected; disarmed (walk-only mode).'
                         self._disarm_now()
                         return
@@ -1860,12 +1845,24 @@ class Controller:
         if exclusive:
             with self.lock:
                 if self.generation == generation and self.mode in EXCLUSIVE_MODES:
-                    self._disarm_now()  # Keep the MCU-side exclusive-mode watchdog alive.
+                    self._disarm_now()
             return
         target = DEFAULT_DEG if mode == 'hold' else self.policy.default_deg
         if inferring:
             if phase == 'getup':
                 twist, head = [0.0]*3, [0.0]*4
+
+            # Deadband check on motion command
+            is_driving = (abs(twist[0]) > 0.03 or abs(twist[1]) > 0.03 or abs(twist[2]) > 0.05)
+            ramp_rate = CONTROL_PERIOD / 0.35
+            if is_driving and mode == 'policy' and phase == 'walk':
+                self._walk_blend = min(1.0, self._walk_blend + ramp_rate)
+            else:
+                self._walk_blend = max(0.0, self._walk_blend - ramp_rate)
+
+            if not is_driving and self._walk_blend == 0.0:
+                self.policy_needs_reset = True
+
             begin = time.monotonic()
             with self.policy_lock:
                 acquired = time.monotonic()
@@ -1890,31 +1887,37 @@ class Controller:
                 observations = (filt['grav'], filt['gyro_rad'], filt['angles_deg'], filt['vels_deg'], twist, head)
                 if sitstand_phase != 'idle':
                     action = selected.infer(*observations, action_alphas=ss_alphas)
-                    target = selected.action_to_deg(action, action_scale=ss_scale)
+                    policy_target = selected.action_to_deg(action, action_scale=ss_scale)
                 elif roulade_alphas is not None:
                     action = selected.infer(*observations, action_alphas=roulade_alphas)
-                    target = selected.action_to_deg(action)
+                    policy_target = selected.action_to_deg(action)
                 else:
                     action = selected.infer(*observations)
-                    target = selected.action_to_deg(action)
+                    policy_target = selected.action_to_deg(action)
             finish = time.monotonic()
             with self.lock:
                 self.inferred += 1; self.infer_times.append(finish)
                 self.infer_ms.append((finish-begin)*1000)
+
+            if mode == 'policy' and phase == 'walk':
+                target = [
+                    (1.0 - self._walk_blend) * d + self._walk_blend * p
+                    for d, p in zip(DEFAULT_DEG, policy_target)
+                ]
+            else:
+                target = policy_target
         with self.lock:
             self._check_roller_glide_locked(time.monotonic())
-            # A stop arriving during ONNX always wins; never send its obsolete action.
             if self.generation != generation:
                 return
             mode = self.mode
             if mode in EXCLUSIVE_MODES:
                 return
             if rolling and self._expire_roulade_locked(time.monotonic()):
-                return  # An inference finishing late must not submit an expired action.
+                return
             command_mode = {'shadow':DISARM,'off':DISARM,'hold':HOLD,'policy':POLICY}[mode]
             if self.arm_pending:
                 command_mode = ARM
-                # Initial enable always uses measured angles.
                 target = list(fb.angles)
                 self.arm_pending = False
                 if inferring and (rolling or picking or sitting or kicking):
@@ -1961,7 +1964,6 @@ class Controller:
                 self._action_first_target = None
 
     def _keep_warm_idle(self):
-        """Run one dummy pass on an idle session so all policy sessions stay hot."""
         with self.lock:
             phase = self.recovery.phase
             pending = self.action_preparation
@@ -1990,7 +1992,6 @@ class Controller:
                     pending['warm_passes'] += 1
 
     def run(self):
-        # Pin the 50 Hz balance control thread to core 0 (isolated from WebUI/Bridge on core 1 and voice on cores 2..3).
         try:
             policy_cpu = getattr(self, '_policy_cpu', None)
             if policy_cpu is not None:
@@ -2015,9 +2016,6 @@ class Controller:
                 missed = int((now-deadline)/CONTROL_PERIOD)+1
                 self.loop_missed += missed; deadline += missed*CONTROL_PERIOD
             else:
-                # Use spare budget to keep inactive ONNX sessions warm; run every tick only during
-                # action preparation, otherwise throttle to 5 Hz so background dummy passes don't
-                # double 50 Hz CPU load, steal L1/L2 cache, or push ticks over budget.
                 self._warm_tick += 1
                 preparing = self.action_preparation is not None
                 need_warm = (preparing and deadline - now > 0.008) or (
@@ -2042,7 +2040,6 @@ class Controller:
             self.bridge.notify('duck_command', encode_command(self.seq, 0, DISARM, DEFAULT_DEG))
 
     def lease_status(self):
-        """Lightweight status snapshot for high-rate internal lease and speech checks."""
         now = time.monotonic()
         with self.lock:
             fb = self.feedback
@@ -2179,7 +2176,6 @@ class Controller:
                 command_timeout_enabled=False, imu_stale_ms=IMU_STALE_S*1000)
             result['mcu_runtime'] = dict(self.diagnostics)
             voltage = self._battery_voltage(now)
-            # The protection can stay latched after the measured voltage recovers.
             result['battery'] = dict(voltage_v=voltage / 1000 if voltage is not None else None,
                                      below_threshold=voltage is not None and voltage <= LOW_BATTERY_MV,
                                      low=self.battery_phase != 'normal',

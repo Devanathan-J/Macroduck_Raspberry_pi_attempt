@@ -3,9 +3,6 @@
 Replaces the Arduino Uno Q STM32 + RouterBridge with a single-board Pi 4 loop:
 - Feetech STS3215 servos over UART (default /dev/serial0 @ 1,000,000 baud) via pyserial
 - MPU6050 IMU over I2C (default bus 1, addr 0x68) via mpu_fusion.MPU6050Fusion
-  python
-#   using axis_map=(1, 2, 3) to translate macroduck_v4 (+Y fwd, +X right, +Z up)
-#   into microduck_rl body frame (+X fwd, +Y left, +Z up).
 """
 from __future__ import annotations
 
@@ -65,6 +62,9 @@ _GRAVITY = 9.80665
 
 # Default 1:1 software motor signs; overridden per-ID by "dir" in python/motor_calib.json.
 DEFAULT_MOTOR_SIGN = [1.0] * len(MOTOR_IDS)
+
+# Set True to freeze neck/head (30..33) at DEFAULT_DEG during walking; False for normal ONNX head motion.
+LOCK_HEAD_IN_WALK = True
 
 
 def _load_joint_calib() -> tuple[Dict[int, tuple[float, float]], Dict[int, int], Dict[int, float]]:
@@ -141,7 +141,7 @@ class STS3215UART:
     def _read_reply(self, expected_id: int, expected_data_len: int) -> Optional[bytes]:
         total = expected_data_len + 4  # 0xFF 0xFF ID LEN [ERR + DATA...] CHK
         buf = bytearray()
-        deadline = time.monotonic() + max(self.timeout, 0.015)
+        deadline = time.monotonic() + 0.004
         while time.monotonic() < deadline and len(buf) < total + 16:
             waiting = self._ser.in_waiting
             need = max(1, min(waiting, total + 16 - len(buf))) if waiting else (total - len(buf) if not buf else 1)
@@ -376,8 +376,7 @@ class PiBridge:
             self._last_cmd_us = self._now_us()
             self._have_cmd = True
             targets = list(targets)
-            # TEMP: hold neck/head (30..33) at default pose while walking (delete to re-enable policy head motion).
-            if mode == POLICY:
+            if LOCK_HEAD_IN_WALK and mode == POLICY:
                 for i, sid in enumerate(MOTOR_IDS):
                     if sid in (30, 31, 32, 33):
                         targets[i] = DEFAULT_DEG[i]
