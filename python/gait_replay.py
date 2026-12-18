@@ -1,6 +1,8 @@
 """Load simulated joint trajectory from servo_gait_log.md and offset it relative to the physical robot's DEFAULT_DEG."""
 from __future__ import annotations
+import json
 import math
+import os
 from pathlib import Path
 
 try:
@@ -33,16 +35,34 @@ def _find_gait_path(path: Path | None = None) -> Path | None:
     return None
 
 
-def load_gait_data(path: Path | None = None) -> tuple[list[list[float]], list[list[float]]]:
+def load_gait_trajectory(path: Path | None = None):
+    configured_path = os.environ.get('DUCK_GAIT_LOG')
+    if path is None and configured_path:
+        path = Path(configured_path)
     p = _find_gait_path(path)
     if p is None:
-        return [], []
+        return [], [], []
+
+    reference_path = os.environ.get('DUCK_GAIT_REFERENCE')
+    references = None
+    if reference_path:
+        references = json.loads(Path(reference_path).read_text(encoding='utf-8'))
+    neutral = SIM_NEUTRAL_TICKS
+    signs = [1] * len(JOINT_NAMES)
+    if references is not None:
+        neutral = [float(references[name]['standing_tick']) for name in JOINT_NAMES]
+        signs = [float(references[name]['sign']) for name in JOINT_NAMES]
+        if any(not 0 <= tick <= 4095 for tick in neutral) or any(sign not in (-1, 1) for sign in signs):
+            raise ValueError('Invalid simulation standing tick or direction in gait reference')
+
+    scale = gait_factor('DUCK_GAIT_SCALE')
 
     pos_cols: list[int] | None = None
     trq_cols: list[int] | None = None
     is_ticks = False
     frames: list[list[float]] = []
     torques: list[list[float]] = []
+    times: list[float] = []
 
     for line in p.read_text(encoding='utf-8-sig').splitlines():
         line = line.strip()
@@ -58,30 +78,93 @@ def load_gait_data(path: Path | None = None) -> tuple[list[list[float]], list[li
                 pos_cols = [cells.index(f'pos_{name}') for name in JOINT_NAMES]
                 is_ticks = False
                 trq_cols = [cells.index(f'torque_{name}') for name in JOINT_NAMES] if f'torque_{JOINT_NAMES[0]}' in cells else None
+            if pos_cols is not None:
+                time_col = cells.index('t_s')
             continue
         if not cells or cells[0].startswith('---'):
             continue
         try:
+            sample_time = float(cells[time_col])
             if is_ticks:
+                ticks = [float(cells[idx]) for idx in pos_cols]
+                if any(not 0 <= tick <= 4095 for tick in ticks):
+                    raise ValueError('position tick outside 0–4095')
                 deg = [
-                    float(DEFAULT_DEG[i]) + (float(cells[idx]) - SIM_NEUTRAL_TICKS[i]) * _DEG_PER_TICK
-                    for i, idx in enumerate(pos_cols)
+                    DEFAULT_DEG[i] + scale * signs[i] * (tick - neutral[i]) * _DEG_PER_TICK
+                    for i, tick in enumerate(ticks)
                 ]
             else:
-                deg = [math.degrees(float(cells[idx])) for idx in pos_cols]
+                deg = [
+                    DEFAULT_DEG[i] + scale * (math.degrees(float(cells[idx])) - DEFAULT_DEG[i])
+                    for i, idx in enumerate(pos_cols)
+                ]
             deg.append(0.0)  # virtual mouth (ID 34)
-            if len(deg) == len(MOTOR_IDS):
-                frames.append(deg)
-                if trq_cols is not None:
-                    torques.append([float(cells[idx]) for idx in trq_cols])
-                else:
-                    torques.append([0.0] * len(JOINT_NAMES))
-        except (ValueError, IndexError):
-            continue
+            torque = [float(cells[idx]) for idx in trq_cols] if trq_cols is not None else []
+            if not all(math.isfinite(x) for x in (sample_time, *deg, *torque)):
+                raise ValueError('non-finite sample')
+            if times and sample_time <= times[-1]:
+                raise ValueError('timestamps must increase')
+        except (ValueError, IndexError) as exc:
+            raise ValueError(f'Invalid gait frame in {p}: {exc}') from exc
+        times.append(sample_time)
+        frames.append(deg)
+        torques.append(torque)
 
+    if len(times) < 2:
+        raise ValueError(f'Expected at least two gait frames in {p}')
+    return frames, torques, [sample - times[0] for sample in times]
+
+
+def gait_factor(name: str) -> float:
+    value = float(os.environ.get(name, '1'))
+    if not 0 < value <= 1:
+        raise ValueError(f'{name} must be greater than 0 and at most 1')
+    return value
+
+
+def gait_limit_report(frames, limits):
+    report = []
+    for i, name in enumerate(JOINT_NAMES):
+        sid = MOTOR_IDS[i]
+        low, high = limits.get(sid, (-math.inf, math.inf))
+        values = [frame[i] for frame in frames]
+        count = sum(value < low or value > high for value in values)
+        report.append((sid, name, min(values), max(values), low, high, count))
+    return report
+
+
+def load_gait_data(path: Path | None = None) -> tuple[list[list[float]], list[list[float]]]:
+    frames, torques, _ = load_gait_trajectory(path)
     return frames, torques
 
 
 def load_gait_log(path: Path | None = None) -> list[list[float]]:
     frames, _ = load_gait_data(path)
     return frames
+
+
+if __name__ == '__main__':
+    import argparse
+
+    parser = argparse.ArgumentParser(description='Check replay ranges against motor_calib.json.')
+    parser.add_argument('--reference-template', action='store_true',
+                        help='Print an editable JSON reference for all 14 physical joints.')
+    args = parser.parse_args()
+    if args.reference_template:
+        print(json.dumps({
+            name: {'standing_tick': tick, 'sign': 1}
+            for name, tick in zip(JOINT_NAMES, SIM_NEUTRAL_TICKS)
+        }, indent=2))
+        raise SystemExit(0)
+
+    from pi_bridge import JOINT_LIMITS_DEG
+
+    frames, _, times = load_gait_trajectory()
+    if not frames:
+        raise SystemExit('Gait file missing')
+    print(f'{len(frames)} frames, {times[-1] / gait_factor("DUCK_GAIT_RATE"):.2f} seconds')
+    report = gait_limit_report([DEFAULT_DEG, *frames], JOINT_LIMITS_DEG)
+    for sid, name, minimum, maximum, low, high, count in report:
+        print(f'{sid} {name:16} goal {minimum:6.1f}..{maximum:5.1f} deg '
+              f'limit {low:6.1f}..{high:5.1f} deg, {count} outside')
+    raise SystemExit(any(row[-1] for row in report))

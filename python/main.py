@@ -98,6 +98,8 @@ def parse_args():
                         help='Web UI HTTP port (default: 9527)')
     parser.add_argument('--host', default='0.0.0.0', help='Web UI bind host (default: 0.0.0.0)')
     parser.add_argument('--dry-run', action='store_true', help='Simulate servos/IMU without hardware')
+    parser.add_argument('--align-onnx-standing', action='store_true',
+                        help='Align the Walk ONNX input and output home to the physical standing pose')
     return parser.parse_args()
 
 
@@ -123,7 +125,7 @@ def main():
         axis_map=(1, 2, 3),
         dry_run=args.dry_run,
     )
-    controller = Controller(bridge)
+    controller = Controller(bridge, align_onnx_standing=args.align_onnx_standing)
     if available_cpus and len(available_cpus) >= 2:
         controller._policy_cpu = available_cpus[0]
     DATA.mkdir(parents=True, exist_ok=True)
@@ -204,8 +206,8 @@ def main():
         except ValueError as exc: raise HTTPException(400, str(exc))
 
     def walking_motion(_body: dict = None):
-        try: return controller.start_walking_motion()
-        except ValueError as exc: raise HTTPException(400, str(exc))
+        try: return access.web_action('walking_motion')
+        except (OSError, ValueError) as exc: raise HTTPException(400, str(exc))
 
     def walking_motion_stop(_body: dict = None):
         return controller.stop_walking_motion()

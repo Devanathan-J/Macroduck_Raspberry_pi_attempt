@@ -38,11 +38,13 @@ class Policy:
         self.session = None
         self.in_name = self.file = ''
         self.home_deg = HOME_DEG.copy()
+        self.model_home_deg = self.home_deg.copy()
+        self.align_standing = False
         self.swap_xy_cmd = False
         self._obs = np.empty(OBS_DIM, dtype=np.float32)
         self.reset_action_filter()
 
-    def load(self, path=None, *, use_model_home=False, swap_xy_cmd=False):
+    def load(self, path=None, *, use_model_home=False, swap_xy_cmd=False, align_standing=False):
         p = Path(path) if path else default_onnx()
         if p is None:
             return False, 'default model xgoduck_walk.onnx was not found'
@@ -62,20 +64,24 @@ class Policy:
             if len(out.shape) != 2 or out.shape[-1] != ACTION_DIM:
                 raise ValueError(f'expected action shape [1,14], got {out.shape}')
             meta = sess.get_modelmeta().custom_metadata_map
-            self.home_deg = HOME_DEG.copy()
+            self.model_home_deg = HOME_DEG.copy()
             if use_model_home:
                 home = meta.get('default_joint_pos')
                 if home is not None:
                     home = np.array([float(v) for v in home.split(',')], dtype=np.float32)
                     if home.shape != (ACTION_DIM,) or not np.isfinite(home).all():
                         raise ValueError('default_joint_pos must contain 14 finite radians in policy order')
-                    self.home_deg = np.rad2deg(home)
+                    self.model_home_deg = np.rad2deg(home)
                 scale = meta.get('action_scale')
                 if scale is not None:
                     scale_val = float(scale)
                     if not math.isfinite(scale_val) or scale_val <= 0:
                         raise ValueError('action_scale metadata must be positive and finite')
                     self.action_scale = scale_val
+            # Observations and actions are both relative to home. Use the
+            # physical standing pose for both when adapting the walk model.
+            self.align_standing = align_standing
+            self.home_deg = (HOME_DEG if align_standing else self.model_home_deg).copy()
             self.swap_xy_cmd = bool(swap_xy_cmd)
             self.session, self.in_name = sess, inp.name
             self._outputs = [out.name]

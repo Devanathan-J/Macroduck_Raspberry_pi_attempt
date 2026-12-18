@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import math
+from collections import deque
 from pathlib import Path
 import struct
 import threading
@@ -43,15 +44,13 @@ from wire import (
 # Feetech STS3215 Protocol v1 instructions & registers
 _INST_PING = 0x01
 _INST_READ = 0x02
-_INST_WRITE = 0x03
 _INST_SYNC_WRITE = 0x83
 
-_ADDR_ID = 0x05
-_ADDR_PERM_KP = 0x15
+# The Pi runtime only writes torque enable and goal position in RAM.
 _ADDR_TORQUE = 0x28
 _ADDR_GOAL_POS = 0x2A
-_ADDR_UNLOCK = 0x37
-_ADDR_PRESENT_POS = 0x38  # 7 bytes: pos(2), speed(2), load(2), voltage(1)
+_ADDR_PRESENT_POS = 0x38
+_PRESENT_READ_SIZE = 15  # registers 56 through 70, including temperature and current
 
 _DEG_PER_TICK = 360.0 / 4096.0
 _TICKS_PER_DEG = 4096.0 / 360.0
@@ -177,15 +176,15 @@ class STS3215UART:
             self._ser.write(_build_pkt(sid, _INST_PING, []))
             return self._read_reply(sid, 2) is not None
 
-    def read_present(self, sid: int) -> Optional[tuple[int, float, int, int, float]]:
-        """Return (raw_pos, vel_deg_s, voltage_deci_v, err_byte, load_pct) or None."""
+    def read_present(self, sid: int):
+        """Return position, velocity, voltage, reply status, load, temperature and raw current."""
         with self._lock:
             if self._ser is None:
                 return None
             self._ser.reset_input_buffer()
-            self._ser.write(_build_pkt(sid, _INST_READ, [_ADDR_PRESENT_POS, 7]))
-            reply = self._read_reply(sid, 9)
-            if reply is None or len(reply) != 8:
+            self._ser.write(_build_pkt(sid, _INST_READ, [_ADDR_PRESENT_POS, _PRESENT_READ_SIZE]))
+            reply = self._read_reply(sid, _PRESENT_READ_SIZE + 2)
+            if reply is None or len(reply) != _PRESENT_READ_SIZE + 1:
                 return None
             err = reply[0]
             pos = reply[1] | (reply[2] << 8)
@@ -194,19 +193,7 @@ class STS3215UART:
             volt = reply[7]
             vel_deg_s = _sign_mag_speed(spd_raw) * _SPEED_UNIT_TICK_S * _DEG_PER_TICK
             load_pct = _sign_mag_load(load_raw)
-            return pos, vel_deg_s, volt, err, load_pct
-
-    def write_byte(self, sid: int, addr: int, val: int) -> None:
-        with self._lock:
-            if self._ser is None:
-                return
-            self._ser.write(_build_pkt(sid, _INST_WRITE, [addr & 0xFF, val & 0xFF]))
-
-    def write_bytes(self, sid: int, addr: int, data: List[int]) -> None:
-        with self._lock:
-            if self._ser is None:
-                return
-            self._ser.write(_build_pkt(sid, _INST_WRITE, [addr & 0xFF, *[v & 0xFF for v in data]]))
+            return pos, vel_deg_s, volt, err, load_pct, reply[8], reply[14] | (reply[15] << 8)
 
     def set_torque_all(self, enabled: bool) -> None:
         val = 1 if enabled else 0
@@ -284,6 +271,9 @@ class PiBridge:
         self._errors = [0] * len(MOTOR_IDS)
         self._last_goals_raw = [SERVO_CENTER_POS] * len(MOTOR_IDS)
         self._last_tx_ms = 0.0
+        self._last_tx_at = None
+        self._motor_samples = [None] * len(MOTOR_IDS)
+        self._telemetry_samples = deque(maxlen=8)
         self._servo_mask = 0
         self._t0 = time.monotonic()
 
@@ -298,15 +288,17 @@ class PiBridge:
     def provide(self, name: str, handler: Callable[[bytes], None]) -> None:
         self._handlers[name] = handler
 
-    def get_motor_telemetry(self) -> dict:
+    def get_motor_telemetry(self, feedback_seq: int) -> dict:
         with self._lock:
+            samples = next((samples for seq, samples in reversed(self._telemetry_samples)
+                            if seq == feedback_seq), ())
             return {
-                "loads_pct": list(self._loads_pct),
-                "volts_v": [v / 10.0 for v in self._volts_deci_v],
-                "goals_raw": list(self._last_goals_raw),
-                "raw_pos": list(self._raw_pos),
-                "errors": list(self._errors),
+                "samples": samples,
+                "goals_raw": tuple(self._last_goals_raw),
+                "goals_deg": tuple(self._raw_to_deg(i, raw) for i, raw in enumerate(self._last_goals_raw)),
+                "tx_at": self._last_tx_at,
                 "tx_ms": self._last_tx_ms,
+                "dry_run": self.dry_run,
             }
 
     def connect(self, timeout: float = 0.0) -> None:
@@ -412,10 +404,13 @@ class PiBridge:
                     
             goals = [self._deg_to_raw(i, targets[i]) for i in range(len(MOTOR_IDS))]
             self._last_goals_raw = goals
+            self._last_tx_at = None
+            self._last_tx_ms = 0.0
             if want_enable and not self.dry_run:
                 t_tx = time.monotonic()
                 self._bus.sync_write_goals(goals)
-                self._last_tx_ms = (time.monotonic() - t_tx) * 1000.0
+                self._last_tx_at = time.monotonic()
+                self._last_tx_ms = (self._last_tx_at - t_tx) * 1000.0
 
     def _handle_servo(self, payload: bytes) -> None:
         if len(payload) != SERVO.size:
@@ -479,10 +474,12 @@ class PiBridge:
                 self._volts_deci_v = [74] * len(MOTOR_IDS)
                 self._loads_pct = [0.0] * len(MOTOR_IDS)
                 self._errors = [0] * len(MOTOR_IDS)
+                self._motor_samples = [None] * len(MOTOR_IDS)
                 self._servo_mask = ALL_MASK
             return ALL_MASK, NO_SERVO_ERRORS
         mask = 0
         errors = bytearray(len(MOTOR_IDS))
+        samples = [None] * len(MOTOR_IDS)
         for i, sid in enumerate(MOTOR_IDS):
             if sid in self.skip_ids:
                 mask |= 1 << i
@@ -492,10 +489,18 @@ class PiBridge:
                 self._volts_deci_v[i] = 0
                 self._loads_pct[i] = 0.0
                 continue
-            res = self._bus.read_present(sid)
+            with self._lock:
+                res = self._bus.read_present(sid)
+                sample_at = time.monotonic()
+                command_seq = self._command_seq if self._enabled and self._last_tx_at is not None else None
+                goal_raw = self._last_goals_raw[i] if command_seq is not None else None
             if res is None:
                 continue
-            raw_pos, vel_deg_s, volt, err, load_pct = res
+            raw_pos, vel_deg_s, volt, err, load_pct, temp_c, current_raw = res
+            samples[i] = (sample_at, command_seq, goal_raw,
+                          self._raw_to_deg(i, goal_raw) if goal_raw is not None else None,
+                          raw_pos, load_pct * self.motor_sign[i], volt / 10.0, err, temp_c, current_raw)
+            errors[i] = err
             if 0 <= raw_pos <= 4095:
                 mask |= 1 << i
                 self._raw_pos[i] = raw_pos
@@ -503,27 +508,27 @@ class PiBridge:
                 self._vels_deg[i] = vel_deg_s * self.motor_sign[i]
                 self._volts_deci_v[i] = volt
                 self._loads_pct[i] = load_pct * self.motor_sign[i]
-                errors[i] = err
         with self._lock:
             self._servo_mask = mask
             self._errors = list(errors)
+            self._motor_samples = samples
         return mask, bytes(errors)
 
     def _run(self) -> None:
         next_t = time.monotonic()
         reports = 0
         while not self._stop.is_set():
-            start_us = self._now_us()
             t_start = time.monotonic()
             mask, _errors = self._poll_servos()
             imu_ok, ax, ay, az, gx, gy, gz = self._poll_imu()
-            now_us = self._now_us()
             work_us = int((time.monotonic() - t_start) * 1_000_000)
 
             with self._lock:
+                now_us = self._now_us()
                 self._seq = (self._seq + 1) & 0xFFFFFFFF
+                self._telemetry_samples.append((self._seq, tuple(self._motor_samples)))
                 flags = (1 if imu_ok else 0) | (2 if self._enabled else 0) | (16 if self._servo_debug else 0)
-                cmd_age = ((start_us - self._last_cmd_us) & 0xFFFFFFFF) if self._have_cmd else 0xFFFFFFFF
+                cmd_age = ((now_us - self._last_cmd_us) & 0xFFFFFFFF) if self._have_cmd else 0xFFFFFFFF
                 state_pkt = STATE.pack(
                     b"DQS2", 3, flags, mask,
                     self._seq, now_us, now_us, self._command_seq, cmd_age,

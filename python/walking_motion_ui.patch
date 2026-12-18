@@ -1,0 +1,76 @@
+--- a/assets/app.js
++++ b/assets/app.js
+@@ -236,11 +236,12 @@
+   try {
+     if (walkingMotionActive) {
+       await post('walking-motion/stop', {});
+-      setText('message', () => t('Walking motion stopped (default pose)', '步态测试已停止（恢复默认姿态）'));
++      setText('message', () => t('Returning to default pose', '正在恢复默认姿态'));
+     } else {
+       zero(false);
+-      await post('walking-motion', {});
+-      setText('message', () => t('Walking motion started (5.0s)', '开始执行 5 秒步态测试'));
++      const run = await post('walking-motion', {});
++      walkingMotionActive = !!run.active;
++      setText('message', () => t(`Preparing ${run.seconds.toFixed(1)}s replay`, `正在准备 ${run.seconds.toFixed(1)} 秒步态测试`));
+     }
+   } catch (e) { showError(e); }
+   finally { walkingMotionBusy = false; }
+@@ -477,10 +478,16 @@
+ };
+ $('walking-help')?.addEventListener('toggle', e => { if (e.currentTarget.open && (keys.size || motion.some(Boolean))) zero(); });
+ window.addEventListener('keydown', e => {
+-  if (e.defaultPrevented || e.target.closest?.('#walking-help, #hardware-check, #voltage-dialog')) return;
++  if (e.defaultPrevented) return;
++  if (e.code === 'Space' && walkingMotionActive) {
++    e.preventDefault();
++    if (!e.repeat) $('stop').click();
++    return;
++  }
++  if (e.target.closest?.('#walking-help, #hardware-check, #voltage-dialog')) return;
+   if (e.code === 'Escape' && walkingMotionActive) {
+     e.preventDefault();
+-    post('walking-motion/stop', {}).then(() => setText('message', () => t('Walking motion cut off (default pose)', '步态测试已急停（恢复默认姿态）'))).catch(showError);
++    if (!e.repeat) post('walking-motion/stop', {}).then(() => setText('message', () => t('Walking motion aborted', '步态测试已中止'))).catch(showError);
+     return;
+   }
+   if (e.code === 'Space' && [$('voltage-help'), $('servo-current-label'), $('servo-encoder-label'), $('dismiss-control-tip')].includes(e.target)) return;
+@@ -538,11 +545,14 @@
+     showSitstand(sitstand);
+     showKick(kick);
+     const wm = s.walking_motion;
++    $('walking-motion').title = wm?.error || '';
+     walkingMotionActive = !!wm?.active;
+     $('walking-motion').disabled = walkingMotionBusy || (!walkingMotionActive && (!s.control_ready || !wm?.loaded || actionPreparing || sitActive || kickRunning || imuCalibrationActive));
+     setText('walking-motion', () => {
+       if (!walkingMotionActive) return t('Walking motion', '步态测试 (5s)');
+-      const rem = Math.max(0, ((wm.total - wm.index) * 0.02)).toFixed(1);
++      if (wm.phase === 'arming' || wm.phase === 'prepare') return t('Preparing [Esc]', '正在准备 [Esc]');
++      if (wm.phase === 'return_default') return t('Returning to default pose', '正在恢复默认姿态');
++      const rem = wm.remaining_s.toFixed(1);
+       return t(`Stop motion (${rem}s) [Esc]`, `停止测试 (${rem}s) [Esc]`);
+     });
+     document.querySelector('[data-mode="policy"]').disabled = !s.control_ready || sitActive || kickRunning;
+--- a/assets/index.html
++++ b/assets/index.html
+@@ -76,9 +76,9 @@
+         disabled>Right kick</button><label class="mode-toggle"><input id="roller-mode" type="checkbox"
+           role="switch"><span data-zh="滑行模式">Skating mode</span> <span id="roller-state" data-zh="关">Off</span></label>
+     </div>
+-    <p class="hint" data-zh="默认姿态保持站立。行走 / 起身支持行走和跌倒后起身。点击「步态测试」可执行 5 秒仿真轨迹并在结束后回到默认姿态（按 Esc 立即停止测试，按空格键卸力）。">Default
++    <p class="hint" data-zh="默认姿态保持站立。行走 / 起身支持行走和跌倒后起身。点击「步态测试」可执行 5 秒仿真轨迹并在结束后回到默认姿态（按 Esc 停止测试并恢复默认姿态，按空格键卸力）。">Default
+       pose holds a standing pose. Walk / get up walks and recovers after a fall. Click Walking motion to replay the 5s
+-      simulation trajectory and return to Default pose (press Esc to cut off immediately, or Space to release all
++      simulation trajectory and return to Default pose (press Esc to stop the replay and return to Default pose, or Space to release all
+       torque).</p>
+   </section>
+   <section>
+@@ -216,6 +216,6 @@
+     style="margin:0;padding:10px;background:#111;color:#d6f5d6;border-radius:6px;overflow:auto;max-height:60vh;font-size:12px;line-height:1.4;white-space:pre-wrap;word-break:break-word">Loading…</pre>
+ </dialog>
+ <script src="panel-language.js?v=panel-nav"></script>
+-<script src="app.js?v=walking-motion"></script>
++<script src="app.js?v=walking-motion-2"></script>
+ 
+ </html>
+\ No newline at end of file

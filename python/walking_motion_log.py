@@ -1,142 +1,101 @@
-"""Background CSV logger for Walking Motion hardware feedback (writes to data/)."""
+"""Write one CSV row per motion tick and physical joint."""
 from __future__ import annotations
+
 import csv
 from datetime import datetime
 import queue
 import threading
 import time
+
 from app_paths import DATA
+from gait_replay import JOINT_NAMES
 from rl_core import MOTOR_IDS
 
-JOINT_NAMES = (
-    'right_hip_yaw', 'right_hip_roll', 'right_hip_pitch', 'right_knee', 'right_ankle',
-    'left_hip_yaw', 'left_hip_roll', 'left_hip_pitch', 'left_knee', 'left_ankle',
-    'neck_pitch', 'head_pitch', 'head_yaw', 'head_roll',
-)
 POS_TOLERANCE_DEG = 2.0
-LOAD_EXCEED_PCT = 95.0
-
 HEADER = [
-    'tick', 'phase', 'elapsed_s', 'exec_dt_ms', 'tx_uart_ms',
-    'servo_id', 'joint_name',
-    'sim_pos_deg', 'goal_deg', 'goal_tick',
-    'actual_deg', 'actual_tick', 'pos_error_deg', 'not_achieved',
-    'speed_dps', 'load_pct', 'sim_torque_nm',
-    'torque_exceeded', 'load_excess_pct', 'volt_v', 'err_hex',
+    'tick', 'phase', 'elapsed_s', 'exec_dt_ms', 'frame', 'sim_t_s', 'scale', 'rate', 'dry_run',
+    'command_seq', 'tx_return_mono_s', 'tx_write_ms', 'feedback_seq', 'feedback_rx_mono_s',
+    'servo_id', 'joint_name', 'online', 'requested_deg', 'uart_goal_deg', 'uart_goal_tick',
+    'feedback_mono_s', 'feedback_command_seq', 'feedback_goal_deg', 'feedback_goal_tick',
+    'actual_deg', 'actual_tick', 'pos_error_deg', 'not_achieved', 'speed_dps', 'load_pct',
+    'sim_torque_nm', 'volt_v', 'status_hex', 'temp_c', 'current_raw',
 ]
 
 
 class WalkingMotionLog:
     def __init__(self):
-        self._q: queue.Queue | None = None
-        self._thread: threading.Thread | None = None
+        self._q: queue.SimpleQueue | None = None
         self._t0 = 0.0
         self._last_t: float | None = None
+        self._scale = self._rate = 1.0
         self.path = None
+        self.error = ''
 
-    def start(self) -> str:
+    def start(self, *, scale: float, rate: float) -> str:
         self.stop()
         DATA.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+        stamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
         self.path = DATA / f'walking_motion_{stamp}.csv'
-        self._q = queue.Queue(maxsize=2048)
+        # Open before arming so permissions and disk errors surface to the API.
+        output = self.path.open('x', newline='', encoding='utf-8')
         self._t0 = time.monotonic()
         self._last_t = None
-        q = self._q
-        path = self.path
+        self._scale, self._rate = scale, rate
+        outbox = queue.SimpleQueue()
+        self._q = outbox
+        self.error = ''
 
-        def _writer():
-            with path.open('w', newline='', encoding='utf-8') as f:
-                w = csv.writer(f)
-                w.writerow(HEADER)
-                while True:
-                    batch = q.get()
-                    if batch is None:
-                        break
-                    w.writerows(batch)
-                f.flush()
+        def writer():
+            try:
+                with output:
+                    rows = csv.writer(output)
+                    rows.writerow(HEADER)
+                    while (batch := outbox.get()) is not None:
+                        rows.writerows(batch)
+                    output.flush()
+            except OSError as exc:
+                if self.path == output_path:
+                    self.error = str(exc)
+                print(f'[walking-motion] CSV write failed: {exc}', flush=True)
 
-        self._thread = threading.Thread(target=_writer, name='walking-motion-log', daemon=True)
-        self._thread.start()
-        print(f'[walking-motion] Logging motor feedback to {self.path}', flush=True)
+        output_path = self.path
+        threading.Thread(target=writer, name='walking-motion-log', daemon=True).start()
         return str(self.path)
 
-    def log_tick(
-        self,
-        *,
-        tick: int,
-        phase: str,
-        now: float,
-        sim_deg: list[float] | None,
-        sim_torque: list[float] | None,
-        goal_deg: list[float],
-        fb,
-        telem: dict,
-    ) -> None:
-        if self._q is None or fb is None:
+    def log_tick(self, *, tick, phase, now, frame, sim_t, sim_torque, goal_deg,
+                 command_seq, fb, feedback_received_at, telem):
+        if self._q is None:
             return
-        elapsed_s = now - self._t0
         dt_ms = 0.0 if self._last_t is None else (now - self._last_t) * 1000.0
         self._last_t = now
-
-        loads = telem.get('loads_pct', [0.0] * 15)
-        goals_raw = telem.get('goals_raw', [2047] * 15)
-        raw_pos = telem.get('raw_pos', [2047] * 15)
-        volts = telem.get('volts_v', [0.0] * 15)
-        errs = telem.get('errors', [0] * 15)
-        tx_ms = telem.get('tx_ms', 0.0)
-
+        samples = telem['samples']
         rows = []
         for i, name in enumerate(JOINT_NAMES):
-            sid = MOTOR_IDS[i]
             online = bool(fb.mask & (1 << i))
-            g_deg = float(goal_deg[i])
-            a_deg = float(fb.angles[i]) if online else float('nan')
-            err_deg = (g_deg - a_deg) if online else float('nan')
-            not_achieved = int((not online) or abs(err_deg) > POS_TOLERANCE_DEG)
-            spd = float(fb.velocities[i]) if online else float('nan')
-            load_pct = float(loads[i]) if online else 0.0
-            err_code = int(errs[i]) if i < len(errs) else 0
-            overcurrent = bool(err_code & 0x08)
-            exceeded = int(overcurrent or abs(load_pct) >= LOAD_EXCEED_PCT)
-            excess_pct = round(max(0.0, abs(load_pct) - LOAD_EXCEED_PCT), 2) if exceeded else 0.0
-
+            actual = fb.angles[i] if online else None
+            sample = samples[i] if samples else None
+            sample_at, sample_seq, sample_tick, sample_goal, raw, load, volts, status, temp, current = (
+                sample if sample is not None else (None,) * 10
+            )
+            error = sample_goal - actual if sample_goal is not None and actual is not None else None
+            sent = telem['tx_at'] is not None
             rows.append([
-                tick,
-                phase,
-                round(elapsed_s, 4),
-                round(dt_ms, 2),
-                round(tx_ms, 3),
-                sid,
-                name,
-                round(float(sim_deg[i]), 3) if sim_deg is not None else '',
-                round(g_deg, 3),
-                int(goals_raw[i]),
-                round(a_deg, 3) if online else '',
-                int(raw_pos[i]) if online else '',
-                round(err_deg, 3) if online else '',
-                not_achieved,
-                round(spd, 2) if online else '',
-                round(load_pct, 1) if online else '',
-                round(float(sim_torque[i]), 4) if sim_torque is not None else '',
-                exceeded,
-                excess_pct,
-                round(float(volts[i]), 2) if online else '',
-                f'0x{err_code:02x}',
+                tick, phase, round(now - self._t0, 6), round(dt_ms, 3), frame, sim_t,
+                self._scale, self._rate, int(telem['dry_run']),
+                command_seq, telem['tx_at'], telem['tx_ms'] if sent else None, fb.seq, feedback_received_at,
+                MOTOR_IDS[i], name, int(online), round(goal_deg[i], 3),
+                round(telem['goals_deg'][i], 3) if sent else None, telem['goals_raw'][i] if sent else None,
+                sample_at, sample_seq, sample_goal, sample_tick,
+                round(actual, 3) if actual is not None else None, raw,
+                round(error, 3) if error is not None else None,
+                int(abs(error) > POS_TOLERANCE_DEG) if error is not None else None,
+                round(fb.velocities[i], 2) if online else None, load,
+                sim_torque[i] if sim_torque else None, volts,
+                f'0x{status:02x}' if status is not None else None, temp, current,
             ])
-
-        try:
-            self._q.put_nowait(rows)
-        except queue.Full:
-            pass
+        self._q.put(rows)
 
     def stop(self) -> None:
         if self._q is not None:
-            try:
-                self._q.put(None, timeout=1.0)
-            except Exception:
-                pass
+            self._q.put(None)
             self._q = None
-        if self._thread is not None:
-            self._thread.join(timeout=2.0)
-            self._thread = None
