@@ -7,6 +7,8 @@ import secrets
 import threading
 import time
 from statistics import median
+from gait_replay import load_gait_data
+from walking_motion_log import WalkingMotionLog
 from policy import Policy
 from runtime_gains import RECOMMENDED_GAINS
 from recovery import Recovery
@@ -99,6 +101,7 @@ COMMAND_ACC_X_BIAS_RATE_MS3 = 3.0  # Max slew rate (m/s^2 per s) to prevent virt
 VOLTAGE_TIMEOUT_S = 3.0
 SERVO_ALARM_DISPLAY_S = 2.0
 ALL_SERVO_IDS = tuple(MOTOR_IDS)
+
 
 class EncoderAlarm:
     """Track episodes from servo replies so browser polling cannot count one report twice."""
@@ -205,6 +208,14 @@ class Controller:
         self.left_kick_policy = Policy()
         self.kick_policies = {'left': self.left_kick_policy, 'right': self.right_kick_policy}
         self._walk_blend = 0.0  # 0.0 = Hold Default Pose, 1.0 = Full Walking Policy
+        self.gait_frames, self.gait_torques = load_gait_data()
+        self.gait_log = WalkingMotionLog()
+        self.gait_log_tick = 0
+        self.gait_active = False
+        self.gait_index = 0
+        self.gait_return_steps = 0
+        self.gait_return_total = 20  # 0.4s smooth return to DEFAULT_DEG at 50 Hz
+        self.gait_return_start = None
         self.recovery = Recovery(period_s=CONTROL_PERIOD)
         self.stall = StallRecovery()
         self._last_policy_file = None
@@ -411,6 +422,7 @@ class Controller:
             self._stop_pick_locked()
             self._stop_roulade_locked()
             self._stop_kick_locked()
+            self._stop_walking_motion_locked()
             self.twist, self.head, self.mouth = [0.]*3, [0.]*4, 0.
             self.input_source = 'web'
             self.arm_pending = False
@@ -583,6 +595,47 @@ class Controller:
     def _check_imu_idle_locked(self):
         pass
 
+    def _stop_walking_motion_locked(self):
+        self.gait_active = False
+        self.gait_index = 0
+        self.gait_return_steps = 0
+        self.gait_return_start = None
+        self.gait_log.stop()
+
+    def start_walking_motion(self):
+        with self.lock:
+            if not self.gait_frames:
+                raise ValueError('servo_gait_log.md is not loaded')
+            self._require_motion_available()
+            if self.mode in EXCLUSIVE_MODES:
+                raise ValueError('exit servo_debug first')
+            fb = self._require_feedback(0)
+            self._cancel_actions_locked()
+            self.stall.reset()
+            self.heading.reset()
+            self.recovery.reset()
+            self.policy_needs_reset = True
+            self.twist, self.head, self.mouth = [0.0]*3, [0.0]*4, 0.0
+            # Always arm into 'hold' mode so servos get torque and write goals to UART
+            self.mode = 'hold'
+            self.arm_pending = not fb.enabled
+            self.gait_active = True
+            self.gait_index = 0
+            self.gait_return_steps = 0
+            self.gait_return_start = None
+            self.generation += 1
+            self.last_error = ''
+            self.web_time = time.monotonic()
+            self.gait_log_tick = 0
+            log_path = self.gait_log.start()
+            return {'ok': True, 'active': True, 'frames': len(self.gait_frames), 'log_file': log_path}
+
+    def stop_walking_motion(self):
+        with self.lock:
+            self._stop_walking_motion_locked()
+            self.generation += 1
+            return {'ok': True, 'active': False}
+
     def set_mode(self, mode):
         if mode not in ('shadow', 'off', 'hold', 'policy', 'servo_debug'):
             raise ValueError('unknown mode')
@@ -601,6 +654,7 @@ class Controller:
             if mode == self.mode and not self.fault_hold:
                 self._finish_roller_glide_locked('interrupted')
                 self._cancel_preparation_locked()
+                self._stop_walking_motion_locked()
                 self.web_time = time.monotonic()
                 return {'mode': self.mode}
             if mode in ('hold', 'policy') and self.mode in EXCLUSIVE_MODES:
@@ -726,6 +780,7 @@ class Controller:
         self._cancel_preparation_locked()
         self._action_first_target = None
         self._walk_blend = 0.0
+        self._stop_walking_motion_locked()
         self._stop_pick_locked()
         self._stop_roulade_locked()
         self._stop_sitstand_locked()
@@ -1570,8 +1625,6 @@ class Controller:
                     generation = self.generation
                     self.recovery.reset(); self.policy_needs_reset = True
                     self._cancel_actions_locked()
-                #elif time.monotonic()-self.web_time > MANUAL_INPUT_TIMEOUT_S:
-                    #self.twist = [0.0]*3
             elif mode in EXCLUSIVE_MODES:
                 if time.monotonic()-self.web_time > 2.0:
                     self.mode = mode = 'shadow'; self.generation += 1
@@ -1715,7 +1768,7 @@ class Controller:
                     self.roulade_until = min(max_until, max(self.roulade_until, now + CONTROL_PERIOD * 3.0))
             self._expire_roulade_locked(now)
             rolling = self._roulade_on(now) and self.action_preparation is None
-            if mode in ('shadow', 'policy') and not rolling:
+            if mode in ('shadow', 'policy') and not rolling and not self.gait_active:
                 changed = self.recovery.update(filt['grav'] if filt else [0,0,0],
                                                now, valid)
                 self.policy_needs_reset |= changed
@@ -1838,7 +1891,31 @@ class Controller:
                            else (fb.angles if fb and len(fb.angles) == len(MOTOR_IDS) else None))
                 if src_deg is not None:
                     sit_seed_deg = [float(src_deg[int(i)]) for i in POLICY_INDEX]
-            inferring = mode in ('shadow','policy') and valid
+            gait_playing = self.gait_active and mode in ('shadow', 'hold')
+            gait_target = None
+            gait_log_meta = None
+            if gait_playing and not self.arm_pending:
+                if self.gait_index < len(self.gait_frames):
+                    idx = self.gait_index
+                    gait_target = list(self.gait_frames[idx])
+                    gait_log_meta = ('replay', idx, gait_target, self.gait_torques[idx])
+                    self.gait_index += 1
+                    if self.gait_index >= len(self.gait_frames):
+                        self.gait_return_start = list(gait_target)
+                        self.gait_return_steps = self.gait_return_total
+                elif self.gait_return_steps > 0 and self.gait_return_start is not None:
+                    step_i = self.gait_return_total - self.gait_return_steps + 1
+                    a = 0.5 * (1.0 - math.cos(math.pi * step_i / self.gait_return_total))
+                    gait_target = [
+                        s + a * (d - s) for s, d in zip(self.gait_return_start, DEFAULT_DEG)
+                    ]
+                    gait_log_meta = ('return_default', self.gait_log_tick, None, None)
+                    self.gait_return_steps -= 1
+                    if self.gait_return_steps <= 0:
+                        self._stop_walking_motion_locked()
+                else:
+                    self._stop_walking_motion_locked()
+            inferring = (not gait_playing) and mode in ('shadow','policy') and valid
             if inferring:
                 self.policy_needs_reset = False
             exclusive = mode in EXCLUSIVE_MODES
@@ -1848,6 +1925,8 @@ class Controller:
                     self._disarm_now()
             return
         target = DEFAULT_DEG if mode == 'hold' else self.policy.default_deg
+        if gait_target is not None:
+            target = gait_target
         if inferring:
             if phase == 'getup':
                 twist, head = [0.0]*3, [0.0]*4
@@ -1932,6 +2011,19 @@ class Controller:
             if inferring and command_mode == POLICY:
                 self._last_policy_file = selected.file
             self._send_motion_locked(fb, command_mode, target)
+            if gait_log_meta is not None and hasattr(self.bridge, 'get_motor_telemetry'):
+                phase_name, _idx, sim_deg, sim_trq = gait_log_meta
+                self.gait_log.log_tick(
+                    tick=self.gait_log_tick,
+                    phase=phase_name,
+                    now=time.monotonic(),
+                    sim_deg=sim_deg,
+                    sim_torque=sim_trq,
+                    goal_deg=target,
+                    fb=fb,
+                    telem=self.bridge.get_motor_telemetry(),
+                )
+                self.gait_log_tick += 1
             recorder = getattr(self, 'roulade_recorder', None)
             if recorder is not None:
                 now_rec = time.monotonic()
@@ -2197,6 +2289,12 @@ class Controller:
             result['sitstand'] = self._sitstand_status_locked(now)
             result['right_kick'] = self._kick_status_locked(now, 'right')
             result['left_kick'] = self._kick_status_locked(now, 'left')
+            result['walking_motion'] = dict(
+                active=self.gait_active,
+                index=self.gait_index,
+                total=len(self.gait_frames),
+                loaded=bool(self.gait_frames),
+            )
             if self.mode in ('shadow','policy'):
                 if self.kick_until and self.recovery.phase == 'walk':
                     result['active_model'] = self.kick_policies[self.kick_side].file

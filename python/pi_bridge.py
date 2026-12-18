@@ -106,6 +106,13 @@ def _sign_mag_speed(raw_u16: int) -> float:
     return -float(mag) if (raw_u16 & 0x8000) else float(mag)
 
 
+def _sign_mag_load(raw_u16: int) -> float:
+    # STS3215 Present Load (0x3C): 0..1000 in 0.1% units; bit 10 (0x0400) is direction.
+    mag = raw_u16 & 0x03FF
+    pct = min(100.0, mag * 0.1)
+    return -pct if (raw_u16 & 0x0400) else pct
+
+
 class STS3215UART:
     """Minimal half-duplex Feetech STS3215 Protocol v1 driver over pyserial."""
 
@@ -149,7 +156,6 @@ class STS3215UART:
             if not chunk:
                 continue
             buf.extend(chunk)
-            # Scan for 0xFF 0xFF header in case of echo/noise bytes.
             while len(buf) >= 2 and not (buf[0] == 0xFF and buf[1] == 0xFF):
                 del buf[0]
             if len(buf) >= 4:
@@ -159,7 +165,7 @@ class STS3215UART:
                     pkt = buf[:pkt_size]
                     body = pkt[2:-1]
                     if pkt[2] == expected_id and pkt_len == expected_data_len and _checksum(body) == pkt[-1]:
-                        return bytes(pkt[4:-1])  # ERR + params
+                        return bytes(pkt[4:-1])
                     del buf[0]
         return None
 
@@ -171,8 +177,8 @@ class STS3215UART:
             self._ser.write(_build_pkt(sid, _INST_PING, []))
             return self._read_reply(sid, 2) is not None
 
-    def read_present(self, sid: int) -> Optional[tuple[int, float, int, int]]:
-        """Return (raw_pos, vel_deg_s, voltage_deci_v, err_byte) or None."""
+    def read_present(self, sid: int) -> Optional[tuple[int, float, int, int, float]]:
+        """Return (raw_pos, vel_deg_s, voltage_deci_v, err_byte, load_pct) or None."""
         with self._lock:
             if self._ser is None:
                 return None
@@ -184,9 +190,11 @@ class STS3215UART:
             err = reply[0]
             pos = reply[1] | (reply[2] << 8)
             spd_raw = reply[3] | (reply[4] << 8)
+            load_raw = reply[5] | (reply[6] << 8)
             volt = reply[7]
             vel_deg_s = _sign_mag_speed(spd_raw) * _SPEED_UNIT_TICK_S * _DEG_PER_TICK
-            return pos, vel_deg_s, volt, err
+            load_pct = _sign_mag_load(load_raw)
+            return pos, vel_deg_s, volt, err, load_pct
 
     def write_byte(self, sid: int, addr: int, val: int) -> None:
         with self._lock:
@@ -272,6 +280,10 @@ class PiBridge:
         self._vels_deg = [0.0] * len(MOTOR_IDS)
         self._raw_pos = [SERVO_CENTER_POS] * len(MOTOR_IDS)
         self._volts_deci_v = [0] * len(MOTOR_IDS)
+        self._loads_pct = [0.0] * len(MOTOR_IDS)
+        self._errors = [0] * len(MOTOR_IDS)
+        self._last_goals_raw = [SERVO_CENTER_POS] * len(MOTOR_IDS)
+        self._last_tx_ms = 0.0
         self._servo_mask = 0
         self._t0 = time.monotonic()
 
@@ -285,6 +297,17 @@ class PiBridge:
 
     def provide(self, name: str, handler: Callable[[bytes], None]) -> None:
         self._handlers[name] = handler
+
+    def get_motor_telemetry(self) -> dict:
+        with self._lock:
+            return {
+                "loads_pct": list(self._loads_pct),
+                "volts_v": [v / 10.0 for v in self._volts_deci_v],
+                "goals_raw": list(self._last_goals_raw),
+                "raw_pos": list(self._raw_pos),
+                "errors": list(self._errors),
+                "tx_ms": self._last_tx_ms,
+            }
 
     def connect(self, timeout: float = 0.0) -> None:
         if not self.dry_run:
@@ -305,7 +328,7 @@ class PiBridge:
                 )
                 cal_path = Path(__file__).resolve().parent / "mpu6050_cal.json"
                 loaded_cal = self._imu.load_calibration(cal_path)
-                ok_cal = self._imu.calibrate_startup(samples=100)  # ~0.4 s still-check
+                ok_cal = self._imu.calibrate_startup(samples=100)
                 print(
                     f"[pi-bridge] MPU6050 cal_loaded={loaded_cal} gyro_bias_cal={ok_cal} "
                     f"gyro_bias={self._imu.gyro_bias_raw}",
@@ -386,9 +409,13 @@ class PiBridge:
                 self._enabled = want_enable
                 if not self.dry_run:
                     self._bus.set_torque_all(want_enable)
+                    
+            goals = [self._deg_to_raw(i, targets[i]) for i in range(len(MOTOR_IDS))]
+            self._last_goals_raw = goals
             if want_enable and not self.dry_run:
-                goals = [self._deg_to_raw(i, targets[i]) for i in range(len(MOTOR_IDS))]
+                t_tx = time.monotonic()
                 self._bus.sync_write_goals(goals)
+                self._last_tx_ms = (time.monotonic() - t_tx) * 1000.0
 
     def _handle_servo(self, payload: bytes) -> None:
         if len(payload) != SERVO.size:
@@ -411,7 +438,6 @@ class PiBridge:
                 self._servo_debug = False
                 ok = True
             elif op in (SERVO_UNLOCK, SERVO_SET_ID, SERVO_SET_PERM_KP_KD):
-                # Hard-blocked: never unlock or modify servo EEPROM registers.
                 print(f"[pi-bridge] blocked EEPROM servo op={op} id={sid}", flush=True)
                 ok = False
             elif op == SERVO_PING and not self.dry_run:
@@ -451,32 +477,36 @@ class PiBridge:
                 self._vels_deg = [0.0] * len(MOTOR_IDS)
                 self._raw_pos = [self._deg_to_raw(i, d) for i, d in enumerate(self._targets_deg)]
                 self._volts_deci_v = [74] * len(MOTOR_IDS)
+                self._loads_pct = [0.0] * len(MOTOR_IDS)
+                self._errors = [0] * len(MOTOR_IDS)
                 self._servo_mask = ALL_MASK
             return ALL_MASK, NO_SERVO_ERRORS
         mask = 0
         errors = bytearray(len(MOTOR_IDS))
         for i, sid in enumerate(MOTOR_IDS):
             if sid in self.skip_ids:
-                # Virtual mouth slot (no physical servo on bus).
                 mask |= 1 << i
                 self._raw_pos[i] = SERVO_CENTER_POS
                 self._angles_deg[i] = self._targets_deg[i]
                 self._vels_deg[i] = 0.0
                 self._volts_deci_v[i] = 0
+                self._loads_pct[i] = 0.0
                 continue
             res = self._bus.read_present(sid)
             if res is None:
                 continue
-            raw_pos, vel_deg_s, volt, err = res
+            raw_pos, vel_deg_s, volt, err, load_pct = res
             if 0 <= raw_pos <= 4095:
                 mask |= 1 << i
                 self._raw_pos[i] = raw_pos
                 self._angles_deg[i] = self._raw_to_deg(i, raw_pos)
                 self._vels_deg[i] = vel_deg_s * self.motor_sign[i]
                 self._volts_deci_v[i] = volt
+                self._loads_pct[i] = load_pct * self.motor_sign[i]
                 errors[i] = err
         with self._lock:
             self._servo_mask = mask
+            self._errors = list(errors)
         return mask, bytes(errors)
 
     def _run(self) -> None:
@@ -501,7 +531,7 @@ class PiBridge:
                     ax, ay, az, gx, gy, gz,
                     *self._angles_deg, *self._vels_deg, *self._targets_deg,
                 )
-                if mask != ALL_MASK:
+                if mask != ALL_MASK or any(_errors):
                     state_pkt += STATE_REPLY_DETAIL.pack(0, 0, _errors)
                 raw_pkt = RAW.pack(b"DQR2", mask, 0, *self._raw_pos)
                 volts = list(self._volts_deci_v)

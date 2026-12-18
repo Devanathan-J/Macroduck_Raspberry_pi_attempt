@@ -203,6 +203,13 @@ def main():
         try: return access.web_action('kick', 'left')
         except ValueError as exc: raise HTTPException(400, str(exc))
 
+    def walking_motion(_body: dict = None):
+        try: return controller.start_walking_motion()
+        except ValueError as exc: raise HTTPException(400, str(exc))
+
+    def walking_motion_stop(_body: dict = None):
+        return controller.stop_walking_motion()
+
     def servo_enter(_body: dict = None):
         try: return access.web_mode('servo_debug')
         except ValueError as exc: raise HTTPException(400, str(exc))
@@ -276,6 +283,8 @@ def main():
     ui.expose_api('POST', '/api/sitstand', sitstand)
     ui.expose_api('POST', '/api/right_kick', right_kick)
     ui.expose_api('POST', '/api/left_kick', left_kick)
+    ui.expose_api('POST', '/api/walking-motion', walking_motion)
+    ui.expose_api('POST', '/api/walking-motion/stop', walking_motion_stop)
     ui.expose_api('POST', '/api/servo/enter', servo_enter)
     ui.expose_api('POST', '/api/servo/exit', servo_exit)
     ui.expose_api('POST', '/api/servo/test', servo_test)
